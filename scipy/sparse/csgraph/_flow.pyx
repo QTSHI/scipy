@@ -32,6 +32,90 @@ class MaximumFlowResult:
         return 'MaximumFlowResult with value of %d' % self.flow_value
 
 
+def _validate_maximum_flow_capacities(csgraph):
+    """Reject capacities that the int32 residual graph cannot represent.
+
+    Residual capacity of an arc can grow to the sum of the capacities of
+    that arc and the opposite arc. Capacities must be non-negative, fit in
+    int32, and, for every pair of distinct vertices, the sum of the two
+    directed capacities must fit in int32. Duplicate entries of the same
+    arc are added together before the check.
+    """
+    data = csgraph.data
+    if data.size == 0:
+        return
+
+    limit = np.iinfo(ITYPE).max
+    if np.issubdtype(data.dtype, np.signedinteger) and np.any(data < 0):
+        raise ValueError("graph capacities must be non-negative")
+    if np.any(data > limit):
+        raise ValueError(
+            "graph capacities must fit in a 32-bit signed integer"
+        )
+    # Canonical format has one entry per arc, so two capacities of at most
+    # limit // 2 cannot sum past limit.
+    if (csgraph.has_canonical_format and
+            not np.any(data > (limit // 2))):
+        return
+
+    n = csgraph.shape[0]
+    rows = np.repeat(np.arange(n, dtype=np.int64), np.diff(csgraph.indptr))
+    cols = csgraph.indices.astype(np.int64, copy=False)
+    caps = data.astype(np.int64, copy=False)
+    off_diagonal = (rows != cols) & (caps > 0)
+    if not np.any(off_diagonal):
+        return
+    rows = rows[off_diagonal]
+    cols = cols[off_diagonal]
+    caps = caps[off_diagonal]
+
+    order = np.lexsort((cols, rows))
+    rows = rows[order]
+    cols = cols[order]
+    caps = caps[order]
+    if rows.size > 1:
+        boundary = np.empty(rows.size, dtype=bool)
+        boundary[0] = True
+        # wraparound is disabled for this module, so spell the "all but last"
+        # slice with an explicit stop instead of a negative index.
+        last = rows.size - 1
+        boundary[1:] = ((rows[1:] != rows[:last]) | (cols[1:] != cols[:last]))
+        if not boundary.all():
+            group = np.cumsum(boundary) - 1
+            n_groups = int(group[group.size - 1]) + 1
+            summed = np.zeros(n_groups, dtype=np.int64)
+            np.add.at(summed, group, caps)
+            rows = rows[boundary]
+            cols = cols[boundary]
+            caps = summed
+            if np.any(caps > limit):
+                raise ValueError(
+                    "graph capacities must fit in a 32-bit signed integer"
+                )
+
+    key_dtype = np.dtype([("row", np.int64), ("col", np.int64)])
+    keys = np.empty(rows.size, dtype=key_dtype)
+    keys["row"] = rows
+    keys["col"] = cols
+    opposite = np.empty(rows.size, dtype=key_dtype)
+    opposite["row"] = cols
+    opposite["col"] = rows
+    positions = np.searchsorted(keys, opposite)
+    in_range = positions < rows.size
+    clipped = np.minimum(positions, rows.size - 1)
+    matched = in_range & (keys[clipped] == opposite)
+    # Each unordered pair is found twice. Keep the row < col orientation.
+    selected = matched & (rows < cols)
+    if not np.any(selected):
+        return
+    opposite_caps = caps[positions[selected]]
+    if np.any(caps[selected] > limit - opposite_caps):
+        raise ValueError(
+            "sum of capacities of opposite arcs must fit in a "
+            "32-bit signed integer"
+        )
+
+
 def maximum_flow(csgraph, source, sink, *, method='dinic'):
     r"""
     maximum_flow(csgraph, source, sink)
@@ -39,6 +123,11 @@ def maximum_flow(csgraph, source, sink, *, method='dinic'):
     Maximize the flow between two vertices in a graph.
 
     .. versionadded:: 1.4.0
+
+    .. versionchanged:: 2.0.0
+        Negative capacities, capacities outside the 32-bit signed range, and
+        opposite arcs whose capacities sum to more than ``2**31 - 1`` raise
+        ``ValueError``.
 
     Parameters
     ----------
@@ -74,8 +163,9 @@ def maximum_flow(csgraph, source, sink, *, method='dinic'):
         if the input graph is not in CSR format.
 
     ValueError:
-        if the capacity values are not integers, or the source or sink are out
-        of bounds.
+        if the capacity values are not integers, are negative, do not fit in
+        a 32-bit signed integer, or the capacities of two opposite arcs sum
+        to more than ``2**31 - 1``, or the source or sink are out of bounds.
 
     Notes
     -----
@@ -104,6 +194,14 @@ def maximum_flow(csgraph, source, sink, *, method='dinic'):
     :math:`x\mathbb{Q}` for some fixed :math:`x \in \mathbb{R}`, it is possible
     to reduce the problem to the integral case by scaling all capacities
     accordingly.
+
+    Capacities and residual capacities are stored in 32-bit signed integers.
+    Every capacity must be non-negative and at most ``2**31 - 1``. The
+    residual capacity of an arc can become the sum of that arc's capacity and
+    the capacity of the opposite arc, so that sum must be at most
+    ``2**31 - 1`` as well. ``flow_value`` is the net flow leaving the source,
+    accumulated in a 64-bit integer. Each stored edge flow still fits in 32
+    bits; the total may be larger.
 
     Solving a maximum-flow problem can be used for example for graph cuts
     optimization in computer vision [3]_.
@@ -235,8 +333,6 @@ def maximum_flow(csgraph, source, sink, *, method='dinic'):
         raise TypeError("graph must be in CSR format")
     if not issubclass(csgraph.dtype.type, np.integer):
         raise ValueError("graph capacities must be integers")
-    elif csgraph.dtype != ITYPE:
-        csgraph = csgraph.astype(ITYPE)
     if source == sink:
         raise ValueError("source and sink vertices must differ")
     if csgraph.shape[0] != csgraph.shape[1]:
@@ -247,6 +343,15 @@ def maximum_flow(csgraph, source, sink, *, method='dinic'):
     if sink < 0 or sink >= csgraph.shape[0]:
         raise ValueError('sink value ({}) must be between '.format(sink) +
                          '0 and {}'.format(csgraph.shape[0] - 1))
+
+    # The solvers store capacities and residual capacities as int32. A
+    # residual can grow to the sum of the two opposite capacities, which
+    # `_validate_maximum_flow_capacities` rejects. Widening the solver to
+    # int64 would also avoid the overflow, but the returned flow matrix
+    # would no longer be int32.
+    _validate_maximum_flow_capacities(csgraph)
+    if csgraph.dtype != ITYPE:
+        csgraph = csgraph.astype(ITYPE)
 
     # Sorted indices are needed by both the _add_reverse_edges() and
     # the _make_edge_pointers() function.
@@ -280,7 +385,10 @@ def maximum_flow(csgraph, source, sink, *, method='dinic'):
     elif isinstance(csgraph_orig, csr_matrix):
         flow_matrix = csr_matrix(flow_matrix)
     source_flow = flow_array[m.indptr[source]:m.indptr[source + 1]]
-    return MaximumFlowResult(source_flow.sum(), flow_matrix)
+    # Edge flows fit in int32. Accumulate in int64 so the net flow out of
+    # the source is not wrapped when several of those flows are large.
+    flow_value = np.sum(source_flow, dtype=np.int64)
+    return MaximumFlowResult(flow_value, flow_matrix)
 
 
 def _add_reverse_edges(a):

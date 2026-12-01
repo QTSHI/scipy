@@ -208,3 +208,126 @@ def test_make_tails(a, expected):
     a = csr_array(a, dtype=np.int32)
     tails = _make_tails(a)
     assert_array_equal(tails, expected)
+
+
+def _path_graph(c01, c12, dtype=np.int64):
+    """Graph 0 -> 1 -> 2 with the given capacities."""
+    data = np.array([c01, c12], dtype=dtype)
+    return csr_array((data, [1, 2], [0, 1, 2, 2]), shape=(3, 3))
+
+
+# Regression tests for https://github.com/scipy/scipy/issues/26888.
+# maximum_flow stores capacities and residual capacities as int32. A residual
+# capacity can become the sum of the two opposite arc capacities.
+
+
+@pytest.mark.parametrize('method', methods)
+@pytest.mark.parametrize('capacities,dtype,match', [
+    ((5, -1), np.int64, "non-negative"),
+    ((5, -1), np.int32, "non-negative"),
+    ((2**31, 3), np.int64, "32-bit signed integer"),
+    ((2**32 + 5, 7), np.int64, "32-bit signed integer"),
+    ((np.uint32(2**31), np.uint32(3)), np.uint32, "32-bit signed integer"),
+])
+def test_raises_on_capacity_outside_int32(method, capacities, dtype, match):
+    graph = _path_graph(*capacities, dtype=dtype)
+    with pytest.raises(ValueError, match=match):
+        maximum_flow(graph, 0, 2, method=method)
+
+
+@pytest.mark.parametrize('method', methods)
+def test_int32_max_capacity_with_smaller_bottleneck(method):
+    cap = np.iinfo(np.int32).max
+    res = maximum_flow(_path_graph(cap, 3), 0, 2, method=method)
+    assert res.flow_value == 3
+    assert res.flow_value.dtype == np.int64
+    assert res.flow.dtype == np.int32
+
+
+@pytest.mark.parametrize('method', methods)
+def test_raises_on_opposite_arc_capacity_sum(method):
+    cap = np.iinfo(np.int32).max
+    arcs = [(0, 2), (2, 1), (1, 3), (0, 4), (4, 1), (1, 2), (2, 5), (5, 3)]
+    rows, cols = zip(*arcs)
+    graph = csr_array(
+        (np.full(len(arcs), cap, dtype=np.int64), (rows, cols)),
+        shape=(6, 6),
+    )
+    with pytest.raises(ValueError, match="opposite arcs"):
+        maximum_flow(graph, 0, 3, method=method)
+
+
+@pytest.mark.parametrize('method', methods)
+def test_opposite_arc_sum_at_int32_limit(method):
+    # 2**30 + (2**30 - 1) == 2**31 - 1, which still fits in int32.
+    forward = 2**30
+    backward = 2**30 - 1
+    graph = csr_array(
+        (np.array([forward, backward, forward], dtype=np.int64),
+         ([0, 1, 1], [1, 0, 2])),
+        shape=(3, 3),
+    )
+    res = maximum_flow(graph, 0, 2, method=method)
+    assert res.flow_value == forward
+    assert res.flow_value.dtype == np.int64
+
+
+@pytest.mark.parametrize('method', methods)
+def test_raises_when_opposite_arc_sum_exceeds_int32(method):
+    cap = 2**30
+    graph = csr_array(
+        (np.array([cap, cap, 1], dtype=np.int64), ([0, 1, 1], [1, 0, 2])),
+        shape=(3, 3),
+    )
+    with pytest.raises(ValueError, match="opposite arcs"):
+        maximum_flow(graph, 0, 2, method=method)
+
+
+@pytest.mark.parametrize('method', methods)
+def test_raises_when_duplicate_capacities_sum_past_int32(method):
+    half = 2**30
+    graph = csr_array(
+        (np.array([half, half, 1], dtype=np.int64),
+         np.array([1, 1, 2]),
+         np.array([0, 2, 3, 3])),
+        shape=(3, 3),
+    )
+    with pytest.raises(ValueError, match="32-bit signed integer"):
+        maximum_flow(graph, 0, 2, method=method)
+
+
+@pytest.mark.parametrize('method', methods)
+def test_explicit_zero_opposite_of_int32_max_capacity(method):
+    cap = int(np.iinfo(np.int32).max)
+    graph = csr_array(
+        (np.array([cap, 0, 4], dtype=np.int64),
+         np.array([1, 0, 2]),
+         np.array([0, 1, 3, 3])),
+        shape=(3, 3),
+    )
+    res = maximum_flow(graph, 0, 2, method=method)
+    assert res.flow_value == 4
+    assert res.flow.dtype == np.int32
+
+
+@pytest.mark.parametrize('method', methods)
+def test_flow_value_above_int32_when_edge_flows_fit(method):
+    # Two disjoint paths. Each capacity fits in int32 and there is no
+    # opposite arc, so the int32 residual updates stay exact. The net flow
+    # does not fit in int32.
+    cap = int(np.iinfo(np.int32).max)
+    graph = csr_array(
+        (np.full(4, cap, dtype=np.int64), ([0, 1, 0, 2], [1, 3, 2, 3])),
+        shape=(4, 4),
+    )
+    res = maximum_flow(graph, 0, 3, method=method)
+    assert res.flow_value == 2 * cap
+    assert res.flow_value.dtype == np.int64
+    assert res.flow.dtype == np.int32
+    expected = np.array([
+        [0, cap, cap, 0],
+        [-cap, 0, 0, cap],
+        [-cap, 0, 0, cap],
+        [0, -cap, -cap, 0],
+    ])
+    assert_array_equal(res.flow.toarray(), expected)
